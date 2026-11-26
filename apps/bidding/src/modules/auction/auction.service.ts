@@ -50,7 +50,7 @@ export class AuctionService {
     private readonly awardService: AuctionAwardService,
     private readonly mediaFiles: MediaFileClient,
     private readonly ekycClient: EkycVerificationClient,
-  ) {}
+  ) { }
 
   async create(
     shipperId: string,
@@ -224,6 +224,8 @@ export class AuctionService {
   }
 
   async list(query: ListAuctionsQueryDto) {
+    await this.synchronizeDueAuctions();
+
     const filter: Record<string, unknown> = {};
     if (query.status) filter.status = query.status;
     if (query.shipperId) filter.shipperId = query.shipperId;
@@ -243,6 +245,40 @@ export class AuctionService {
         totalPages: Math.ceil(totalItems / query.pageSize),
       },
     };
+  }
+
+  /**
+   * Đồng bộ trạng thái các phiên đã tới giờ mở (PENDING -> OPEN) hoặc đã hết giờ (OPEN/PENDING -> COMPLETED/CANCELLED_NO_BIDS)
+   * trước khi truy vấn danh sách để bộ lọc status luôn chính xác 100%.
+   */
+  async synchronizeDueAuctions(): Promise<void> {
+    const now = new Date();
+    const dueToOpen = await this.auctionRepo.find(
+      {
+        status: AuctionStatus.PENDING,
+        startTime: { $lte: now },
+        endTime: { $gt: now },
+      },
+      0,
+      50,
+    );
+    for (const auction of dueToOpen) {
+      auction.status = AuctionStatus.OPEN;
+      await auction.save();
+      this.emitStatus(auction);
+    }
+
+    const dueToClose = await this.auctionRepo.find(
+      {
+        status: { $in: [AuctionStatus.PENDING, AuctionStatus.OPEN] },
+        endTime: { $lte: now },
+      },
+      0,
+      50,
+    );
+    for (const auction of dueToClose) {
+      await this.getAndSynchronizeStatus(auction._id);
+    }
   }
 
   async findById(auctionId: string) {
@@ -427,9 +463,9 @@ export class AuctionService {
     const winningBid =
       auction.auctionType === AuctionType.PUBLIC
         ? await this.bidModel
-            .findOne({ auctionId: auction._id })
-            .sort({ bidAmount: 1, bidTime: 1 })
-            .exec()
+          .findOne({ auctionId: auction._id })
+          .sort({ bidAmount: 1, bidTime: 1 })
+          .exec()
         : null;
     auction.winningBidId = winningBid?._id ?? null;
     await auction.save();
@@ -482,6 +518,17 @@ export class AuctionService {
     if (!winningBid) throw new NotFoundException('Winning bid not found');
     await this.awardService.createForWinner(auction, winningBid);
     return this.serialize(auction);
+  }
+
+  async approveFallback(auctionId: string, actorId: string, role: string) {
+    const auction = await this.auctionRepo.findById(auctionId);
+    if (!auction) throw new NotFoundException('Auction not found');
+    this.assertOwnerOrAdmin(auction, actorId, role);
+    const updated = await this.awardService.approveFallbackCandidate(
+      auctionId,
+      auction.shipperId,
+    );
+    return this.serialize(updated);
   }
 
   /**
@@ -612,9 +659,9 @@ export class AuctionService {
       const winningBid =
         auction.auctionType === AuctionType.PUBLIC
           ? await this.bidModel
-              .findOne({ auctionId: auction._id })
-              .sort({ bidAmount: 1, bidTime: 1 })
-              .exec()
+            .findOne({ auctionId: auction._id })
+            .sort({ bidAmount: 1, bidTime: 1 })
+            .exec()
           : null;
       auction.winningBidId = winningBid?._id ?? null;
       shouldSave = true;
@@ -626,9 +673,9 @@ export class AuctionService {
       const winningBid =
         auction.auctionType === AuctionType.PUBLIC
           ? await this.bidModel
-              .findOne({ auctionId: auction._id })
-              .sort({ bidAmount: 1, bidTime: 1 })
-              .exec()
+            .findOne({ auctionId: auction._id })
+            .sort({ bidAmount: 1, bidTime: 1 })
+            .exec()
           : null;
       auction.winningBidId = winningBid?._id ?? null;
       shouldSave = true;
@@ -641,10 +688,23 @@ export class AuctionService {
   }
 
   private async ensureAward(auction: AuctionDocument) {
-    if (auction.awardStatus === 'CREATED' || auction.awardStatus === 'NO_WINNER') return;
-    if (!auction.winningBidId && auction.auctionType === AuctionType.SEALED) return;
+    if (
+      auction.awardStatus === 'CREATED' ||
+      auction.awardStatus === 'NO_WINNER' ||
+      auction.awardStatus === 'CANCELLED_NO_BIDS'
+    ) {
+      return;
+    }
+    if (!auction.winningBidId && auction.auctionType === AuctionType.SEALED) {
+      const bidCount = await this.bidModel
+        .countDocuments({ auctionId: auction._id })
+        .exec();
+      if (bidCount > 0) return;
+    }
     const winningBid = auction.winningBidId
-      ? await this.bidModel.findOne({ _id: auction.winningBidId, auctionId: auction._id }).exec()
+      ? await this.bidModel
+        .findOne({ _id: auction.winningBidId, auctionId: auction._id })
+        .exec()
       : null;
     await this.awardService.createForWinner(auction, winningBid);
   }
@@ -719,10 +779,10 @@ export class AuctionService {
       vehicleSpecs: auction.vehicleSpecs ?? null,
       requiredVehicleDims: auction.vehicleSpecs
         ? {
-            length: auction.vehicleSpecs.length,
-            width: auction.vehicleSpecs.width,
-            height: auction.vehicleSpecs.height,
-          }
+          length: auction.vehicleSpecs.length,
+          width: auction.vehicleSpecs.width,
+          height: auction.vehicleSpecs.height,
+        }
         : null,
       origin: auction.origin,
       destination: auction.destination,
@@ -787,6 +847,7 @@ export class AuctionService {
     const attempts = auction.awardAttempts ?? [];
     const current = attempts.find((attempt) =>
       [
+        'PENDING_SHIPPER_APPROVAL',
         'CREATING',
         'CREATION_FAILED',
         'AWAITING_CARRIER_SIGNATURE',
