@@ -14,6 +14,7 @@ export function toAwardProgressResponse(
   const attempts = auction.awardAttempts ?? [];
   const current = attempts.find((attempt) =>
     [
+      'PENDING_SHIPPER_APPROVAL',
       'CREATING',
       'CREATION_FAILED',
       'AWAITING_CARRIER_SIGNATURE',

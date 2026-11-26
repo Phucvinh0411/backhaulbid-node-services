@@ -338,6 +338,8 @@ export class AuctionService implements OnModuleInit, OnModuleDestroy {
   }
 
   async list(query: ListAuctionsQueryDto) {
+    await this.synchronizeDueAuctions();
+
     const filter: Record<string, unknown> = {};
     if (query.status) filter.status = query.status;
     if (query.shipperId) filter.shipperId = query.shipperId;
@@ -565,9 +567,9 @@ export class AuctionService implements OnModuleInit, OnModuleDestroy {
     const winningBid =
       auction.auctionType === AuctionType.PUBLIC
         ? await this.bidModel
-            .findOne({ auctionId: auction._id })
-            .sort({ bidAmount: 1, bidTime: 1 })
-            .exec()
+          .findOne({ auctionId: auction._id })
+          .sort({ bidAmount: 1, bidTime: 1 })
+          .exec()
         : null;
     auction.winningBidId = winningBid?._id ?? null;
     await auction.save();
@@ -622,6 +624,17 @@ export class AuctionService implements OnModuleInit, OnModuleDestroy {
     if (!winningBid) throw new NotFoundException('Winning bid not found');
     await this.awardService.createForWinner(auction, winningBid);
     return toAuctionResponse(auction);
+  }
+
+  async approveFallback(auctionId: string, actorId: string, role: string) {
+    const auction = await this.auctionRepo.findById(auctionId);
+    if (!auction) throw new NotFoundException('Auction not found');
+    this.assertOwnerOrAdmin(auction, actorId, role);
+    const updated = await this.awardService.approveFallbackCandidate(
+      auctionId,
+      auction.shipperId,
+    );
+    return toAuctionResponse(updated);
   }
 
   /**
@@ -767,9 +780,9 @@ export class AuctionService implements OnModuleInit, OnModuleDestroy {
       const winningBid =
         auction.auctionType === AuctionType.PUBLIC
           ? await this.bidModel
-              .findOne({ auctionId: auction._id })
-              .sort({ bidAmount: 1, bidTime: 1 })
-              .exec()
+            .findOne({ auctionId: auction._id })
+            .sort({ bidAmount: 1, bidTime: 1 })
+            .exec()
           : null;
       auction.winningBidId = winningBid?._id ?? null;
       shouldSave = true;
@@ -781,9 +794,9 @@ export class AuctionService implements OnModuleInit, OnModuleDestroy {
       const winningBid =
         auction.auctionType === AuctionType.PUBLIC
           ? await this.bidModel
-              .findOne({ auctionId: auction._id })
-              .sort({ bidAmount: 1, bidTime: 1 })
-              .exec()
+            .findOne({ auctionId: auction._id })
+            .sort({ bidAmount: 1, bidTime: 1 })
+            .exec()
           : null;
       auction.winningBidId = winningBid?._id ?? null;
       shouldSave = true;
@@ -801,11 +814,17 @@ export class AuctionService implements OnModuleInit, OnModuleDestroy {
   private async ensureAward(auction: AuctionDocument) {
     if (
       auction.awardStatus === 'CREATED' ||
-      auction.awardStatus === 'NO_WINNER'
-    )
+      auction.awardStatus === 'NO_WINNER' ||
+      auction.awardStatus === 'CANCELLED_NO_BIDS'
+    ) {
       return;
-    if (!auction.winningBidId && auction.auctionType === AuctionType.SEALED)
-      return;
+    }
+    if (!auction.winningBidId && auction.auctionType === AuctionType.SEALED) {
+      const bidCount = await this.bidModel
+        .countDocuments({ auctionId: auction._id })
+        .exec();
+      if (bidCount > 0) return;
+    }
     const winningBid = auction.winningBidId
       ? await this.bidModel
           .findOne({ _id: auction.winningBidId, auctionId: auction._id })
