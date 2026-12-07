@@ -2,7 +2,7 @@
 
 > **Dịch Vụ Đấu Giá Ngược Thời Gian Thực (NestJS + MongoDB + WebSockets + RabbitMQ)**
 >
-> BackHaulBid Bidding Service là thành phần chịu tải chính liên quan đến hoạt động thời gian thực (real-time) của hệ thống. Dịch vụ đảm nhận khởi tạo phiên đấu giá ngược, nhận bước giá mới từ tài xế qua WebSocket, lưu vết lịch sử đấu giá, kiểm tra thời gian hết hạn và phát hành sự kiện (Events) sang các dịch vụ khác qua RabbitMQ.
+> BackHaulBid Node Services là monorepo NestJS gồm bidding-service và notification-service. Bidding-service quản lý phiên đấu giá, nhận giá từ nhà xe qua REST/WebSocket, lưu lịch sử giá và phát sự kiện qua RabbitMQ.
 
 ---
 
@@ -39,25 +39,35 @@
     ```
 
 3.  **Cấu hình biến môi trường (`.env`):**
-    Tạo file `.env` tại thư mục gốc:
-    ```env
-    PORT=3000
-    MONGO_URI=mongodb://backhaulbid:backhaulbid_secret@localhost:27017/backhaulbid_bidding?authSource=admin
-    REDIS_URL=redis://:backhaulbid_secret@localhost:6379
-    RABBITMQ_URL=amqp://backhaulbid:backhaulbid_secret@localhost:5672
+    ```powershell
+    Copy-Item .env.example .env
     ```
+    Sau đó thay các giá trị `change-me-*`. `.env` không được commit; chỉ commit
+    `.env.example`.
 
 4.  **Khởi chạy chế độ phát triển (Development):**
     ```bash
     npm run start:dev
     ```
-    *Dịch vụ sẽ được khởi chạy tại cổng **`3000`**. Sockets Gateway lắng nghe kết nối tại `ws://localhost:3000`*
+    *Dịch vụ sẽ được khởi chạy tại cổng **`3001`**. Sockets Gateway lắng nghe kết nối tại `ws://localhost:3001`*
 
-5.  **Biên dịch dự án (Build Production):**
+5.  **Biên dịch và chạy production:**
     ```bash
     npm run build
-    npm run start:prod
+    npm run start:prod:bidding
     ```
+    Chạy notification-service thay bằng `npm run start:prod:notification`.
+
+### Chức năng bidding hiện tại
+
+- Thống kê theo tài khoản: `GET /api/v1/bidding/statistics/me` cho `SHIPPER` và `CARRIER`; tổng quan toàn hệ thống: `GET /api/v1/bidding/statistics/admin` cho `ADMIN`. Bộ lọc nhận `dateFrom`, `dateTo` và `bucket`.
+- Chủ hàng có thể bật `requireCarrierCoverage` cho phiên. Khi đó bidding-service chỉ nhận giá nếu identity-service xác nhận tài khoản nhà xe có chứng từ bảo hiểm trách nhiệm hàng hóa còn hạn và đã được admin duyệt. Bidding-service cần `IDENTITY_SERVICE_URL` và `INTERNAL_SERVICE_TOKEN`; lỗi hoặc timeout của identity-service sẽ từ chối lượt giá.
+- `valueDocuments` nhận tối đa 5 mục `{key, kind}` (kind: `INVOICE`, `RECEIPT`, `CONTRACT`, `PAYMENT_PROOF`, `OTHER`); mục chuỗi từ client cũ được đọc là `UNCLASSIFIED`. Chỉ nhận khóa tệp trong thư mục riêng tư `goods-value-docs`, không nhận URL tùy ý. Public auction, bid và socket không bao giờ trả khóa hay danh sách chứng từ.
+- Khi `requireCarrierCoverage=true`, tạo phiên và cập nhật phiên phải có giá trị hàng lớn hơn 0 và ít nhất một chứng từ `INVOICE`, `RECEIPT`, `CONTRACT` hoặc `PAYMENT_PROOF`. Đây là checklist chuẩn bị của nền tảng, không bảo đảm nhà bảo hiểm chấp thuận.
+- Chủ phiên hoặc admin đọc danh sách và tệp chứng từ qua `GET /api/v1/bidding/auctions/{auctionId}/value-documents` và `.../value-documents/{documentId}/file`. Tệp được đọc từ media-service bằng `INTERNAL_SERVICE_TOKEN`, cần `MEDIA_SERVICE_URL`.
+- Mỗi lượt trao chuyến gửi cho contract-service giá trị hàng khai báo và các tham chiếu chứng từ tại thời điểm đó, kèm khóa nội bộ.
+
+Trong Compose, các URL nội bộ và token giữa service được truyền từ `backhaulbid-infrastructure/docker-compose.yml`. Khi chạy bidding-service độc lập, đặt các biến trên cùng những kết nối MongoDB, Redis, RabbitMQ và wallet trong file `.env`.
 
 ---
 
@@ -66,24 +76,12 @@
 Dự án được cấu trúc theo kiến trúc Module chuẩn của **NestJS**, nhóm các Controller, Service, Gateway và Model liên quan vào từng module chức năng:
 
 ```text
-backhaulbid-bidding-service/
-├── src/
-│   ├── config/              # Cấu hình kết nối bên ngoài (database, rabbitmq, redis)
-│   ├── common/              # Lọc ngoại lệ (filters), interceptors, decorators dùng chung
-│   ├── bidding/             # Module quản lý logic đấu giá ngược thời gian thực
-│   │   ├── bidding.module.ts
-│   │   ├── bidding.controller.ts  # REST APIs quản trị phiên đấu giá
-│   │   ├── bidding.service.ts     # Logic xác thực bước giá, tính giờ đấu giá
-│   │   ├── bidding.gateway.ts     # Xử lý các kết nối Websocket (Socket.io)
-│   │   └── schemas/               # Mongoose schemas (BidSession, BidHistory)
-│   ├── messaging/           # Module gửi/nhận tin nhắn không đồng bộ (RabbitMQ client)
-│   │   ├── messaging.module.ts
-│   │   └── rabbitmq.producer.ts   # Gửi sự kiện khi đấu giá xong (BidWonEvent)
-│   ├── app.module.ts        # Module gốc kết nối tất cả các sub-modules
-│   └── main.ts              # Entrypoint khởi tạo NestFactory & lắng nghe cổng 3000
-├── test/                    # Các file unit/integration tests
-├── package.json             # Khai báo script và dependencies
-├── tsconfig.json            # Cấu hình compile TypeScript
+backhaulbid-node-services/
+├── apps/
+│   ├── bidding/             # REST/WebSocket đấu giá, thống kê, chứng từ giá trị, eligibility nhà xe
+│   └── notification/        # REST/WebSocket notification và RabbitMQ consumer
+├── package.json             # Script build/start/test cho hai ứng dụng NestJS
+├── nest-cli.json            # Khai báo ứng dụng trong monorepo
 └── README.md
 ```
 
@@ -96,14 +94,11 @@ Build Docker Image:
 docker build -t backhaulbid-bidding-service:latest .
 ```
 
-Khởi chạy container:
+Khi chạy độc lập bằng Docker, `MONGO_URI`, `REDIS_URL`, `RABBITMQ_URL` và
+`WALLET_SERVICE_URL` phải dùng hostname mà container có thể truy cập. Trong
+stack BackHaulBid, nên khởi chạy từ `backhaulbid-infrastructure` để Compose
+truyền đúng các URL nội bộ:
 ```bash
-docker run -d \
-  -p 3000:3000 \
-  --name bidding-service \
-  --network backhaulbid-network \
-  -e MONGO_URI=mongodb://backhaulbid:backhaulbid_secret@mongodb:27017/backhaulbid_bidding \
-  -e REDIS_URL=redis://:backhaulbid_secret@redis:6379 \
-  -e RABBITMQ_URL=amqp://backhaulbid:backhaulbid_secret@rabbitmq:5672 \
-  backhaulbid-bidding-service:latest
+cd ../backhaulbid-infrastructure
+docker compose up -d --build bidding-service
 ```
